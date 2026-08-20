@@ -35,7 +35,6 @@ const char* WIFI_PASS = "network-password";
 const int WIFI_RETRY_TIMES[] = {60, 180, 300};
 const int API_RETRY_TIMES[]  = {15, 30, 60};
 #define API_FALLBACK_SLEEP 900
-#define NOT_READY_SLEEP    60   // short poll when the server reports not-ready (202/500)
 
 // TRMNL serves 1bpp black/white images, so 1-bit mode loses nothing and halves
 // the framebuffer vs INKPLATE_3BIT.
@@ -46,6 +45,7 @@ HTTPClient http;
 RTC_DATA_ATTR int lastRefreshRate = 900;          // last server-issued cadence (seconds)
 RTC_DATA_ATTR int wifiRetryCount  = 0;
 RTC_DATA_ATTR int apiRetryCount   = 0;
+RTC_DATA_ATTR uint32_t notReadyStreak = 0;        // consecutive not-ready (202/500) responses
 RTC_DATA_ATTR char lastImageKey[256] = "";        // identifies the image currently on the panel
 RTC_DATA_ATTR bool usedCachedImage = false;       // last cycle skipped the redraw (Image-Cached header)
 RTC_DATA_ATTR int  prevWakeTime    = 0;           // ms awake last cycle (Wake-Time header)
@@ -207,6 +207,16 @@ void apiErrorSleep() {
   goToDeepSleep(seconds);
 }
 
+// A server that says "not ready" (202 = no plugin attached, 500 = transient) may stay
+// that way for days, so the poll has to decay or it quietly eats the battery. Upstream's
+// RefreshInterval::fastPollSeconds ramps 5s -> 60s -> 900s -> 1h; this sketch starts at
+// 60s because a BYOD client never runs the setup handshake that needs 5-second polling.
+int notReadySleep(uint32_t streak) {
+  if (streak <= 10) return 60;    // ~10 min of attentive polling
+  if (streak <= 20) return 900;   // then 15 min for ~2.5 h
+  return 3600;                    // then hourly
+}
+
 // 60/180/300 -> button-only.
 void wifiErrorSleep() {
   showError("Wi-Fi connection failed", "Will retry automatically");
@@ -335,9 +345,13 @@ void setup() {
     // The server responded, so the API path itself is healthy: clear the backoff.
     apiRetryCount = 0;
     if (status == 202 || status == 500) {
-      // 202 = plugin not attached yet; 500 = transient server error. Short poll.
-      int s = respRefresh > 0 ? respRefresh : NOT_READY_SLEEP;
-      Serial.printf("TRMNL not ready (status %u); polling again in %d s\n", status, s);
+      // 202 = plugin not attached yet; 500 = transient server error. Poll again soon, but
+      // decay the interval so a device that is never configured doesn't poll forever.
+      notReadyStreak++;
+      int backoff = notReadySleep(notReadyStreak);
+      int s = respRefresh > backoff ? respRefresh : backoff;  // never poll faster than the ladder
+      Serial.printf("TRMNL not ready (status %u, streak %lu); polling again in %d s\n",
+                    status, (unsigned long)notReadyStreak, s);
       goToDeepSleep(s);
     } else {
       // Unknown status: e-paper retains the prior image, so just re-sleep.
@@ -348,6 +362,7 @@ void setup() {
 
   // Reached only when status == 0: every branch above sleeps and never returns.
   apiRetryCount = 0;
+  notReadyStreak = 0;  // real content, so the not-ready ladder starts over next time
 
   const char* imageUrl = doc["image_url"];
   if (!imageUrl || strlen(imageUrl) == 0) {
